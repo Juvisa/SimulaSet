@@ -13,7 +13,7 @@
 //
 // Compatibilidad: el campo `error` lleva un mensaje legible porque las pestañas
 // abiertas con el frontend anterior lo muestran tal cual al alumno.
-import { AI_OPERATIONS, IMAGE_MEDIA_TYPES, LIMITS, MODELS } from './operations.js';
+import { AI_OPERATIONS, IMAGE_MEDIA_TYPES, LIMITS, MODELS, RETIRED_MODEL_ALIASES } from './operations.js';
 
 export const AI_MESSAGES = Object.freeze({
   method_not_allowed: 'Método no permitido.',
@@ -128,7 +128,9 @@ export const createAnthropicHandler = (deps) => async function handler(req, res)
 
   const operation = Object.prototype.hasOwnProperty.call(AI_OPERATIONS, body.operation) ? AI_OPERATIONS[body.operation] : null;
   if (!operation) return reject('unknown_operation');
-  const modelKey = body.model === undefined ? operation.models[0] : body.model;
+  // Sin modelo, o con un alias retirado (pestañas con el frontend anterior):
+  // el modelo de la operación.
+  const modelKey = body.model === undefined || RETIRED_MODEL_ALIASES.includes(body.model) ? operation.models[0] : body.model;
   if (!operation.models.includes(modelKey)) return reject('model_not_allowed');
   if (!Number.isInteger(body.maxTokens) || body.maxTokens < 1 || body.maxTokens > operation.maxTokens) return reject('max_tokens');
   if (body.systemPrompt !== undefined && (typeof body.systemPrompt !== 'string' || body.systemPrompt.length > LIMITS.systemPromptChars)) {

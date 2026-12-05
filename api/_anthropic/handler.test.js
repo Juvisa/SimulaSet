@@ -134,7 +134,7 @@ describe('lista cerrada de operaciones y límites', () => {
     ['operación desconocida', { ...base, operation: 'chat_libre' }],
     ['sin operación', { ...base, operation: undefined }],
     ['operación heredada de Object', { ...base, operation: 'toString' }],
-    ['modelo no permitido para la operación', { ...base, model: 'sonnet' }],
+    ['modelo no permitido para la operación', { ...base, model: 'opus' }],
     ['maxTokens por encima del tope', { ...base, maxTokens: 801 }],
     ['maxTokens no entero', { ...base, maxTokens: '800' }],
     ['rol de mensaje inválido', { ...base, messages: [{ role: 'system', content: 'x' }] }],
@@ -172,10 +172,10 @@ describe('lista cerrada de operaciones y límites', () => {
     expect(create).not.toHaveBeenCalled();
   });
 
-  it('imagen en analyzer_extract → 200 con Sonnet', async () => {
+  it('imagen en analyzer_extract → 200 con Haiku (lee imágenes)', async () => {
     const { res, create } = await run({ body: extract([image(), { type: 'text', text: 'Extrae la conversación' }]) });
     expect(res.statusCode).toBe(200);
-    expect(create.mock.calls[0][0].model).toBe(MODELS.sonnet);
+    expect(create.mock.calls[0][0].model).toBe(MODELS.haiku);
   });
 
   it.each([
@@ -202,9 +202,16 @@ describe('llamada a Anthropic y respuesta', () => {
 
   it('sin modelo en el cuerpo usa el de la operación', async () => {
     const { create } = await run({ body: { operation: 'analyzer_extract', maxTokens: 2000, messages: [{ role: 'user', content: 'x' }] } });
-    expect(create.mock.calls[0][0].model).toBe(MODELS.sonnet);
+    expect(create.mock.calls[0][0].model).toBe(MODELS.haiku);
     expect(create.mock.calls[0][0].system).toBeUndefined();
   });
+
+  it.each(['simulation_report', 'analyzer_analysis', 'set_engine', 'briefing', 'follow_up', 'value_asset', 'mission_evaluation', 'real_lead_break_ice', 'real_lead_reactivation'])(
+    'pestaña con el frontend anterior (model: "sonnet") en %s → se atiende con Haiku, no con el modelo retirado', async (operation) => {
+      const { res, create } = await run({ body: { operation, model: 'sonnet', maxTokens: AI_OPERATIONS[operation].maxTokens, messages: [{ role: 'user', content: 'x' }] } });
+      expect(res.statusCode).toBe(200);
+      expect(create.mock.calls[0][0].model).toBe('claude-haiku-4-5-20251001');
+    });
 
   it('set_engine devuelve también stop_reason', async () => {
     const { res } = await run({ body: { operation: 'set_engine', model: 'sonnet', maxTokens: 3000, messages: [{ role: 'user', content: 'x' }] } },
@@ -240,5 +247,13 @@ describe('catálogo de operaciones', () => {
       expect(op.maxTokens, name).toBeLessThanOrEqual(3000);
     }
     expect(Object.entries(AI_OPERATIONS).filter(([, op]) => op.images).map(([n]) => n)).toEqual(['analyzer_extract']);
+  });
+
+  it('ningún modelo retirado es alcanzable (claude-sonnet-4-5, retirado el 30/11/2026)', () => {
+    expect(Object.values(MODELS)).not.toContain('claude-sonnet-4-5');
+    expect(Object.values(MODELS).some((id) => /sonnet-4-5/.test(id))).toBe(false);
+    for (const [name, op] of Object.entries(AI_OPERATIONS)) {
+      expect(op.models.map((m) => MODELS[m]), name).toEqual(['claude-haiku-4-5-20251001']);
+    }
   });
 });

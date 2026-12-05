@@ -23,11 +23,11 @@ const RETRYABLE_SET_ERRORS = new Set([
   SET_ENGINE_ERROR_CODES.MAX_TOKENS,
 ]);
 
-// Debe mantenerse en sync con MODELS en api/anthropic.js — este mapa solo se
-// usa en el path de desarrollo directo (VITE_ANTHROPIC_API_KEY en local, sin
-// pasar por el serverless function).
+// Debe mantenerse en sync con MODELS en api/_anthropic/operations.js — este mapa
+// solo se usa en el path de desarrollo directo (VITE_ANTHROPIC_API_KEY en local,
+// sin pasar por el serverless function). Sonnet 4.5 fue retirado el 30/11/2026:
+// todas las operaciones usan Haiku 4.5.
 const MODEL_IDS = {
-  sonnet: 'claude-sonnet-4-5',
   haiku: 'claude-haiku-4-5-20251001',
 };
 const DIRECT_ANTHROPIC_VERSION = '2023-06-01';
@@ -35,7 +35,7 @@ const devApiKey = import.meta.env.VITE_ANTHROPIC_API_KEY;
 const useDirectAnthropicCall = import.meta.env.DEV && !!devApiKey;
 
 const requestClaudeDirect = async ({ systemPrompt, messages, maxTokens, mode, model }) => {
-  const resolvedModel = MODEL_IDS[model] || MODEL_IDS.sonnet;
+  const resolvedModel = MODEL_IDS[model] || MODEL_IDS.haiku;
   const body = { model: resolvedModel, max_tokens: maxTokens, messages };
   if (systemPrompt !== undefined) {
     body.system = [{ type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } }];
@@ -110,8 +110,9 @@ export const requestClaude = async ({ operation, systemPrompt, messages, maxToke
   return mode === 'set_engine' ? data : data.text || '';
 };
 
-// options.model/options.maxTokens son opcionales — sin ellos el comportamiento
-// es idéntico al de siempre (Sonnet, 1500 tokens), así que todos los callers
+// options.model/options.maxTokens son opcionales — sin modelo, el servidor usa el
+// de la operación (hoy Haiku 4.5 en todas: Sonnet 4.5 fue retirado el
+// 30/11/2026); sin maxTokens, 1500. Historia: antes eran Sonnet y 1500, así que todos los callers
 // existentes (reporte final, analizador, briefing, follow-ups) no necesitan
 // tocarse. Solo el chat turno a turno del simulador pasa { model: 'haiku' }
 // explícitamente (ver Simulator.jsx) — es, por lejos, el mayor volumen de
@@ -128,7 +129,8 @@ export const requestClaude = async ({ operation, systemPrompt, messages, maxToke
 // options.operation es obligatoria (ver requestClaude). Los errores del
 // servidor (AiRequestError: 401, 403, 429…) no pasan por el reintento de JSON.
 export const callClaude = async (systemPrompt, messages, options = {}) => {
-  const { model = 'sonnet', maxTokens = MAX_TOKENS, operation } = options;
+  // Sin modelo explícito: lo decide el servidor según la operación.
+  const { model, maxTokens = MAX_TOKENS, operation } = options;
   const text = await requestClaude({ operation, systemPrompt, messages, maxTokens, model });
   const parsed = tryExtractJson(text);
   if (parsed) return parsed;
