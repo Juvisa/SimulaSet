@@ -112,7 +112,7 @@ describe('cliente de /api/anthropic: sesión, operación y errores', () => {
       .mockResolvedValueOnce(okResponse({ text: '{"ok":true}' }));
     const { callClaude } = await loadAnthropic();
 
-    await expect(callClaude('s', [{ role: 'user', content: 'x' }], { operation: 'simulation_report', maxTokens: 2000 })).resolves.toEqual({ ok: true });
+    await expect(callClaude('s', [{ role: 'user', content: 'x' }], { operation: 'simulator_turn', model: 'haiku', maxTokens: 800 })).resolves.toEqual({ ok: true });
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(fetchMock.mock.calls[0][1].headers.Authorization).toBe('Bearer tok-viejo');
     expect(fetchMock.mock.calls[1][1].headers.Authorization).toBe('Bearer tok-nuevo');
@@ -146,10 +146,10 @@ describe('cliente de /api/anthropic: sesión, operación y errores', () => {
     authState.getSession.mockResolvedValue(sessionWith('tok-retry'));
     fetchMock
       .mockResolvedValueOnce(okResponse({ text: 'no es json' }))
-      .mockResolvedValueOnce(okResponse({ text: '{"ok":true}' }));
+      .mockResolvedValueOnce(okResponse({ text: '{"opciones":[{"numero":1,"texto":"hola"}]}' }));
     const { callClaude } = await loadAnthropic();
 
-    await expect(callClaude('s', [{ role: 'user', content: 'x' }], { operation: 'follow_up', maxTokens: 2000 })).resolves.toEqual({ ok: true });
+    await expect(callClaude('s', [{ role: 'user', content: 'x' }], { operation: 'follow_up', maxTokens: 2000 })).resolves.toEqual({ opciones: [{ numero: 1, texto: 'hola' }] });
     expect(fetchMock).toHaveBeenCalledTimes(2);
     for (const [, init] of fetchMock.mock.calls) {
       expect(init.headers.Authorization).toBe('Bearer tok-retry');

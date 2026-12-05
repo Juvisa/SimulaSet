@@ -112,20 +112,21 @@ const Analyzer = () => {
                   text: 'Extrae el texto de esta conversación de WhatsApp o DM. Mantén el formato original con los nombres o indicadores de quién habla. Devuelve solo el texto de la conversación.',
                 },
               ],
-            }]) || 'No se pudo extraer el texto';
+            }]);
+        // extractConversationText lanza un error identificado si la
+        // transcripción llega vacía o cortada: nunca se analiza texto de relleno.
       }
 
       const prompt = buildAnalyzerPrompt(project, form.mode, conversationText);
-      // maxTokens: 3000 en vez del default de 1500 — el contrato de este
+      // maxTokens: 4500 (dic-2026: Sonnet 5.5 escribe análisis más completos y en la prueba real llegó a 3000 en 1 de 10 casos; antes 3000) en vez del default de 1500 — el contrato de este
       // análisis es mucho más grande que el de otros usos de callClaude
       // (arrays anidados de mensajes efectivos/con fricción, señales,
       // aprendizajes...). Con una conversación larga, 1500 truncaba el JSON a
       // mitad de camino ("Respuesta inválida de la IA") y como el reintento
-      // automático de callClaude usa el mismo maxTokens, se truncaba de nuevo
-      // en el mismo punto — el reintento no ayuda si la causa es falta de
-      // espacio, no falta de disciplina de formato. Mismo presupuesto que
-      // callSetEngine, que tiene una forma de respuesta similar.
-      const analysis = await callClaude('Eres un experto analizador de conversaciones de ventas. Responde SOLO en JSON.', [{ role: 'user', content: prompt }], { maxTokens: 3000, operation: 'analyzer_analysis' });
+      // automático de callClaude usaba el mismo maxTokens, se truncaba de nuevo
+      // en el mismo punto. Desde dic-2026 callClaude detecta el corte
+      // (stop_reason) y reintenta con el doble (techo del servidor: 6000).
+      const analysis = await callClaude('Eres un experto analizador de conversaciones de ventas. Responde SOLO en JSON.', [{ role: 'user', content: prompt }], { maxTokens: 4500, operation: 'analyzer_analysis' });
 
       setResult(analysis);
       // Persistencia en Supabase — no se espera esta llamada para no retrasar

@@ -1,21 +1,62 @@
 import { parseAndValidateSetEngineResponse, SET_ENGINE_ERROR_CODES, SetEngineError } from './setEngine.js';
 import { getAiAuthHeaders } from './aiAuth.js';
 import { generatePrimerContactoProfile } from './primerContactoTurn.js';
+import { extractJsonObject, validateAiContract } from './aiContracts.js';
 
 const MAX_TOKENS = 1500;
+const SET_ENGINE_TOKENS = 3000;
 const SET_ENGINE_RETRY_INSTRUCTION = 'La respuesta anterior no cumplió el formato. Genera nuevamente la respuesta completa siguiendo exactamente el contrato JSON. Devuelve únicamente JSON puro, sin markdown ni texto adicional.';
 const JSON_RETRY_INSTRUCTION = 'IMPORTANTE: tu respuesta anterior no fue JSON válido (o quedó incompleta). Responde ÚNICAMENTE con el objeto JSON solicitado — nada de texto antes o después, nada de markdown.';
 
-// Devuelve el objeto ya parseado, o null si no hay nada parseable — nunca deja
-// que un SyntaxError de un JSON truncado escape sin pasar por el reintento.
-const tryExtractJson = (text) => {
-  const jsonMatch = text.match(/\{[\s\S]*\}/);
-  if (!jsonMatch) return null;
-  try {
-    return JSON.parse(jsonMatch[0]);
-  } catch {
-    return null;
+// Respuesta cortada por el límite de tokens: en estas operaciones el techo del
+// servidor es el doble de lo que piden las pantallas (api/_anthropic/operations.js),
+// así que el único reintento usa el doble de espacio con las mismas
+// instrucciones. En las demás (chat del simulador) se conserva el reintento de
+// siempre, con el mismo límite y la instrucción de formato.
+export const RETRY_TOKEN_FACTOR = 2;
+export const TRUNCATION_RETRY_OPERATIONS = Object.freeze(new Set([
+  'simulation_report', 'analyzer_analysis', 'analyzer_extract', 'real_lead_break_ice',
+  'real_lead_reactivation', 'briefing', 'follow_up', 'value_asset', 'set_engine',
+]));
+
+// Fallo en la RESPUESTA de la IA (no del proveedor ni de la sesión): cortada,
+// vacía, sin JSON o sin los campos que necesita la pantalla. `kind` identifica
+// el origen; el mensaje es apto para el alumno (sin contenido ni datos técnicos)
+// y lleva un código breve para que el equipo sepa qué pasó.
+export const AI_RESPONSE_MESSAGES = Object.freeze({
+  truncated: 'La respuesta de la IA quedó incompleta. Inténtalo de nuevo; si se repite, avisa al equipo de Digital SET. (código IA-CORTE)',
+  empty: 'La IA no devolvió contenido. Inténtalo de nuevo; si se repite, avisa al equipo de Digital SET. (código IA-VACIA)',
+  invalid_json: 'La IA respondió en un formato inesperado. Inténtalo de nuevo; si se repite, avisa al equipo de Digital SET. (código IA-FORMATO)',
+  schema: 'La respuesta de la IA llegó sin datos que esta pantalla necesita. Inténtalo de nuevo; si se repite, avisa al equipo de Digital SET. (código IA-CONTRATO)',
+  refusal: 'La IA no procesó esta solicitud por sus políticas de seguridad. Si crees que es un error, avisa al equipo de Digital SET. (código IA-RECHAZO)',
+});
+
+export class AiResponseError extends Error {
+  constructor(kind, { operation, problems } = {}) {
+    super(AI_RESPONSE_MESSAGES[kind] || AI_RESPONSE_MESSAGES.invalid_json);
+    this.name = 'AiResponseError';
+    this.kind = kind;
+    this.operation = operation;
+    this.problems = problems || [];
   }
+}
+
+// Evalúa una respuesta: { value } si es usable; si no, { kind, problems }.
+// Un JSON completo y válido se acepta aunque stop_reason sea max_tokens.
+// Un rechazo de seguridad (stop_reason "refusal", ya tras el respaldo del
+// servidor) no se reintenta: se rechazaría otra vez.
+export const assessJsonResponse = (operation, { text, stop_reason: stopReason }) => {
+  if (stopReason === 'refusal') return { kind: 'refusal' };
+  const value = extractJsonObject(text);
+  if (value) {
+    const problems = validateAiContract(operation, value);
+    if (problems.length === 0) return { value };
+    if (stopReason === 'max_tokens') return { kind: 'truncated', problems };
+    return { kind: 'schema', problems };
+  }
+  if (stopReason === 'max_tokens') return { kind: 'truncated' };
+  if (!String(text || '').trim()) return { kind: 'empty' };
+  return { kind: 'invalid_json' };
 };
 const RETRYABLE_SET_ERRORS = new Set([
   SET_ENGINE_ERROR_CODES.FORMAT,
@@ -26,17 +67,22 @@ const RETRYABLE_SET_ERRORS = new Set([
 // Debe mantenerse en sync con MODELS en api/_anthropic/operations.js — este mapa
 // solo se usa en el path de desarrollo directo (VITE_ANTHROPIC_API_KEY en local,
 // sin pasar por el serverless function). Sonnet 4.5 fue retirado el 30/11/2026:
-// todas las operaciones usan Haiku 4.5.
+// las operaciones de evaluación usan Claude Sonnet 5.5 y el simulador Haiku 4.5.
 const MODEL_IDS = {
+  sonnet: 'claude-sonnet-5-5',
   haiku: 'claude-haiku-4-5-20251001',
 };
+// Mismo esfuerzo que fija el servidor para Sonnet 5.5 (MODEL_PARAMS); el
+// respaldo de seguridad solo existe por el servidor.
+const DIRECT_MODEL_PARAMS = { sonnet: { output_config: { effort: 'low' } } };
 const DIRECT_ANTHROPIC_VERSION = '2023-06-01';
 const devApiKey = import.meta.env.VITE_ANTHROPIC_API_KEY;
 const useDirectAnthropicCall = import.meta.env.DEV && !!devApiKey;
 
-const requestClaudeDirect = async ({ systemPrompt, messages, maxTokens, mode, model }) => {
-  const resolvedModel = MODEL_IDS[model] || MODEL_IDS.haiku;
-  const body = { model: resolvedModel, max_tokens: maxTokens, messages };
+const requestClaudeDirect = async ({ systemPrompt, messages, maxTokens, model }) => {
+  // Sin modelo explícito (operaciones de evaluación): Sonnet, como en el servidor.
+  const modelKey = MODEL_IDS[model] ? model : 'sonnet';
+  const body = { model: MODEL_IDS[modelKey], max_tokens: maxTokens, messages, ...(DIRECT_MODEL_PARAMS[modelKey] || {}) };
   if (systemPrompt !== undefined) {
     body.system = [{ type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } }];
   }
@@ -58,8 +104,8 @@ const requestClaudeDirect = async ({ systemPrompt, messages, maxTokens, mode, mo
   }
 
   const data = await response.json();
-  const text = data.content?.find((block) => block.type === 'text')?.text || '';
-  return mode === 'set_engine' ? { text, stop_reason: data.stop_reason } : { text };
+  const text = (data.content || []).filter((block) => block.type === 'text').map((block) => block.text || '').join('');
+  return { text, stop_reason: data.stop_reason };
 };
 
 // Error de /api/anthropic con su estado HTTP y su código (unauthenticated,
@@ -86,10 +132,12 @@ const postToAi = async (payload, signal, refreshSession = false) => fetch('/api/
 
 // `operation` es obligatoria: el servidor solo acepta las operaciones de su
 // lista cerrada (api/_anthropic/operations.js), con su modelo y tope de tokens.
-export const requestClaude = async ({ operation, systemPrompt, messages, maxTokens, mode, model, signal }) => {
+// Devuelve el texto; con mode 'set_engine' o withMeta, { text, stop_reason }.
+export const requestClaude = async ({ operation, systemPrompt, messages, maxTokens, mode, model, signal, withMeta = false }) => {
+  const wantsMeta = withMeta || mode === 'set_engine';
   if (useDirectAnthropicCall) {
     const { text, stop_reason } = await requestClaudeDirect({ systemPrompt, messages, maxTokens, mode, model });
-    return mode === 'set_engine' ? { text, stop_reason } : text;
+    return wantsMeta ? { text, stop_reason } : text;
   }
   if (!operation) throw new AiRequestError('Falta declarar la operación de IA.', { code: 'missing_operation' });
 
@@ -107,7 +155,7 @@ export const requestClaude = async ({ operation, systemPrompt, messages, maxToke
   }
 
   const data = await response.json();
-  return mode === 'set_engine' ? data : data.text || '';
+  return wantsMeta ? { text: data.text || '', stop_reason: data.stop_reason || null } : data.text || '';
 };
 
 // options.model/options.maxTokens son opcionales — sin modelo, el servidor usa el
@@ -128,24 +176,54 @@ export const requestClaude = async ({ operation, systemPrompt, messages, maxToke
 // oportunidad al modelo. Mismo patrón de reintento que ya usa SET Engine.
 // options.operation es obligatoria (ver requestClaude). Los errores del
 // servidor (AiRequestError: 401, 403, 429…) no pasan por el reintento de JSON.
+//
+// Diciembre 2026: cada respuesta se evalúa (assessJsonResponse) y, si no es
+// usable, se reintenta UNA sola vez según la causa (como máximo 2 solicitudes
+// por acción, igual que antes):
+//   · cortada por límite de tokens, en una operación con techo doble → mismo
+//     prompt con el doble de tokens (no se acortan las instrucciones);
+//   · vacía, sin JSON, sin los campos que necesita la pantalla (contrato) o
+//     cortada en el simulador → instrucción de formato (y la lista de campos
+//     que faltaron), mismo límite.
+// Si el segundo intento tampoco sirve: AiResponseError con su causa.
+const withRetryInstruction = (systemPrompt, problems = []) => {
+  const detail = problems.length ? ` Faltaron o no tenían el formato correcto: ${problems.slice(0, 8).join('; ')}.` : '';
+  const instruction = `${JSON_RETRY_INSTRUCTION}${detail}`;
+  return systemPrompt !== undefined ? `${systemPrompt}\n${instruction}` : instruction;
+};
+
 export const callClaude = async (systemPrompt, messages, options = {}) => {
   // Sin modelo explícito: lo decide el servidor según la operación.
   const { model, maxTokens = MAX_TOKENS, operation } = options;
-  const text = await requestClaude({ operation, systemPrompt, messages, maxTokens, model });
-  const parsed = tryExtractJson(text);
-  if (parsed) return parsed;
+  const first = await requestClaude({ operation, systemPrompt, messages, maxTokens, model, withMeta: true });
+  const firstCheck = assessJsonResponse(operation, first);
+  if (firstCheck.value) return firstCheck.value;
+  if (firstCheck.kind === 'refusal') {
+    console.error('[anthropic] la IA rechazó la solicitud', { operation });
+    throw new AiResponseError('refusal', { operation });
+  }
 
-  const retrySystemPrompt = systemPrompt !== undefined
-    ? `${systemPrompt}\n${JSON_RETRY_INSTRUCTION}`
-    : JSON_RETRY_INSTRUCTION;
-  const retryText = await requestClaude({ operation, systemPrompt: retrySystemPrompt, messages, maxTokens, model });
-  const retryParsed = tryExtractJson(retryText);
-  if (!retryParsed) throw new Error('Respuesta inválida de la IA');
-  return retryParsed;
+  const expand = firstCheck.kind === 'truncated' && TRUNCATION_RETRY_OPERATIONS.has(operation);
+  const retry = await requestClaude({
+    operation,
+    systemPrompt: expand ? systemPrompt : withRetryInstruction(systemPrompt, firstCheck.problems),
+    messages,
+    maxTokens: expand ? maxTokens * RETRY_TOKEN_FACTOR : maxTokens,
+    model,
+    withMeta: true,
+  });
+  const retryCheck = assessJsonResponse(operation, retry);
+  if (retryCheck.value) return retryCheck.value;
+
+  // Solo metadatos (nunca el contenido de la respuesta ni del prompt).
+  console.error('[anthropic] respuesta de IA no utilizable', { operation, first: firstCheck.kind, retry: retryCheck.kind, problems: (retryCheck.problems || []).slice(0, 8) });
+  throw new AiResponseError(retryCheck.kind, { operation, problems: retryCheck.problems });
 };
 
-const runSetEngineAttempt = async (request, systemPrompt, messages, project) => {
-  const result = await request({ operation: 'set_engine', systemPrompt, messages, maxTokens: 3000, mode: 'set_engine' });
+const runSetEngineAttempt = async (request, systemPrompt, messages, project, maxTokens = SET_ENGINE_TOKENS) => {
+  const result = await request({ operation: 'set_engine', systemPrompt, messages, maxTokens, mode: 'set_engine' });
+  // Rechazo de seguridad: no es reintentable (no está en RETRYABLE_SET_ERRORS).
+  if (result.stop_reason === 'refusal') throw new AiResponseError('refusal', { operation: 'set_engine' });
   if (result.stop_reason === 'max_tokens') {
     throw new SetEngineError(SET_ENGINE_ERROR_CODES.MAX_TOKENS, 'La respuesta de la IA se truncó por límite de tokens.');
   }
@@ -153,14 +231,22 @@ const runSetEngineAttempt = async (request, systemPrompt, messages, project) => 
 };
 
 export const createSetEngineCaller = request => async (systemPrompt, messages, project) => {
+  let firstCode;
   try {
     return await runSetEngineAttempt(request, systemPrompt, messages, project);
   } catch (error) {
     if (!RETRYABLE_SET_ERRORS.has(error?.code)) throw error;
+    firstCode = error.code;
   }
 
+  // Cortada por límite: mismo prompt con el doble de tokens (reintentar con el
+  // mismo límite se cortaba otra vez en el mismo punto). Formato/contrato:
+  // instrucción de formato, mismo límite.
+  const truncated = firstCode === SET_ENGINE_ERROR_CODES.MAX_TOKENS;
   try {
-    return await runSetEngineAttempt(request, `${systemPrompt}\n${SET_ENGINE_RETRY_INSTRUCTION}`, messages, project);
+    return truncated
+      ? await runSetEngineAttempt(request, systemPrompt, messages, project, SET_ENGINE_TOKENS * RETRY_TOKEN_FACTOR)
+      : await runSetEngineAttempt(request, `${systemPrompt}\n${SET_ENGINE_RETRY_INSTRUCTION}`, messages, project);
   } catch (error) {
     if (!RETRYABLE_SET_ERRORS.has(error?.code)) throw error;
     throw new SetEngineError(
@@ -218,8 +304,20 @@ RESPONDE EN JSON (sin markdown):
   return { ...profile, temperatura: config.temperatura, canal: config.canal, resistencia: config.resistencia };
 };
 
+// Texto de una conversación a partir de una captura. Si la transcripción llega
+// cortada por el límite, se reintenta una vez con el doble (analizar una
+// conversación incompleta daría un diagnóstico equivocado); si llega vacía o
+// sigue cortada, se informa en lugar de analizar un texto de relleno.
+const EXTRACT_TOKENS = 2000;
 export const extractConversationText = async (messages) => {
-  return requestClaude({ operation: 'analyzer_extract', messages, maxTokens: 2000 });
+  let result = await requestClaude({ operation: 'analyzer_extract', messages, maxTokens: EXTRACT_TOKENS, withMeta: true });
+  if (result.stop_reason === 'refusal') throw new AiResponseError('refusal', { operation: 'analyzer_extract' });
+  if (result.stop_reason === 'max_tokens') {
+    result = await requestClaude({ operation: 'analyzer_extract', messages, maxTokens: EXTRACT_TOKENS * RETRY_TOKEN_FACTOR, withMeta: true });
+  }
+  if (result.stop_reason === 'max_tokens') throw new AiResponseError('truncated', { operation: 'analyzer_extract' });
+  if (!String(result.text || '').trim()) throw new AiResponseError('empty', { operation: 'analyzer_extract' });
+  return result.text;
 };
 
 const VALUE_BUILDER_SYSTEM_PROMPT = `Eres el motor "SET Value Builder", un estratega de contenido y retención conversacional de élite para High-Ticket Setters.
@@ -265,8 +363,11 @@ Genera el Microactivo de Reactivación y los 2 mensajes de entrega siguiendo exa
   let parsed;
   try {
     parsed = await callClaude(VALUE_BUILDER_SYSTEM_PROMPT, [{ role: 'user', content: prompt }], { maxTokens: 2000, operation: 'value_asset' });
-  } catch {
-    throw new Error('No pudimos generar el microactivo. Inténtalo de nuevo.');
+  } catch (error) {
+    // Errores ya identificados (proveedor, sesión, formato) se muestran tal cual,
+    // con su código; solo lo inesperado queda con el mensaje genérico.
+    if (error instanceof AiRequestError || error instanceof AiResponseError) throw error;
+    throw new Error('No pudimos generar el microactivo. Inténtalo de nuevo.', { cause: error });
   }
   if (!parsed?.microactivo || !Array.isArray(parsed?.mensajes) || parsed.mensajes.length < 2) {
     throw new Error('La respuesta no tuvo el formato esperado. Inténtalo de nuevo.');
