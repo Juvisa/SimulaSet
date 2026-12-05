@@ -13,7 +13,7 @@
 //
 // Compatibilidad: el campo `error` lleva un mensaje legible porque las pestañas
 // abiertas con el frontend anterior lo muestran tal cual al alumno.
-import { AI_OPERATIONS, IMAGE_MEDIA_TYPES, LIMITS, MODELS } from './operations.js';
+import { AI_OPERATIONS, IMAGE_MEDIA_TYPES, LIMITS, MODEL_PARAMS, MODELS, RETIRED_MODEL_ALIASES } from './operations.js';
 
 export const AI_MESSAGES = Object.freeze({
   method_not_allowed: 'Método no permitido.',
@@ -23,8 +23,22 @@ export const AI_MESSAGES = Object.freeze({
   unauthenticated: 'Tu sesión expiró o SimulaSET se actualizó. Recarga la página e inicia sesión de nuevo para continuar.',
   forbidden: 'Tu cuenta no tiene acceso a las herramientas de IA.',
   not_configured: 'El servicio de IA no está disponible en este momento.',
+  // Errores del proveedor, separados según si reintentar sirve o no.
   upstream_error: 'No se pudo completar la solicitud de IA. Inténtalo de nuevo en unos segundos.',
+  ai_busy: 'La IA está recibiendo demasiadas solicitudes. Espera un minuto e inténtalo de nuevo. (código IA-SATURADA)',
+  ai_unavailable: 'Esta herramienta de IA no está disponible en este momento por un problema del servicio. Reintentar ahora no lo resolverá; tu trabajo no se perdió. Avisa al equipo de Digital SET si continúa. (código IA-PROVEEDOR)',
 });
+
+// Error de Anthropic → código para el alumno. Permanentes (reintentar no sirve:
+// modelo retirado/inexistente, clave, permisos, saldo, solicitud rechazada) →
+// ai_unavailable; límite de uso → ai_busy; el resto (5xx, 529, red, timeout)
+// es transitorio → upstream_error.
+export const classifyUpstreamError = (error) => {
+  const status = Number(error?.status) || null;
+  if (status === 429) return 'ai_busy';
+  if (status && status >= 400 && status < 500) return 'ai_unavailable';
+  return 'upstream_error';
+};
 
 const ALLOWED_ROLES = new Set(['setter', 'admin']);
 const isPlainObject = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
@@ -128,7 +142,9 @@ export const createAnthropicHandler = (deps) => async function handler(req, res)
 
   const operation = Object.prototype.hasOwnProperty.call(AI_OPERATIONS, body.operation) ? AI_OPERATIONS[body.operation] : null;
   if (!operation) return reject('unknown_operation');
-  const modelKey = body.model === undefined ? operation.models[0] : body.model;
+  // Sin modelo, o con un alias retirado (pestañas con el frontend anterior):
+  // el modelo de la operación.
+  const modelKey = body.model === undefined || RETIRED_MODEL_ALIASES.includes(body.model) ? operation.models[0] : body.model;
   if (!operation.models.includes(modelKey)) return reject('model_not_allowed');
   if (!Number.isInteger(body.maxTokens) || body.maxTokens < 1 || body.maxTokens > operation.maxTokens) return reject('max_tokens');
   if (body.systemPrompt !== undefined && (typeof body.systemPrompt !== 'string' || body.systemPrompt.length > LIMITS.systemPromptChars)) {
@@ -144,13 +160,37 @@ export const createAnthropicHandler = (deps) => async function handler(req, res)
     params.system = [{ type: 'text', text: body.systemPrompt, cache_control: { type: 'ephemeral' } }];
   }
 
+  // Parámetros del modelo (esfuerzo, respaldo…): los fija el servidor. Con
+  // `betas`, la solicitud va por el endpoint beta del SDK (cabecera anthropic-beta).
+  const { betas, ...modelParams } = MODEL_PARAMS[modelKey] || {};
+  Object.assign(params, modelParams);
+
   try {
-    const response = await deps.createAnthropic(config.anthropicKey).messages.create(params);
-    const text = response.content?.find((block) => block.type === 'text')?.text || '';
-    deps.logEvent('ok', { operation: body.operation, model: modelKey, input_tokens: response.usage?.input_tokens, output_tokens: response.usage?.output_tokens });
-    return send(200, operation.stopReason ? { text, stop_reason: response.stop_reason } : { text });
+    const anthropic = deps.createAnthropic(config.anthropicKey);
+    const response = betas
+      ? await anthropic.beta.messages.create({ ...params, betas: [...betas] })
+      : await anthropic.messages.create(params);
+    // Se unen todos los bloques de texto (normalmente uno); los demás (thinking,
+    // fallback…) no son parte del contrato y se ignoran, pero se registran.
+    const blocks = Array.isArray(response.content) ? response.content : [];
+    const text = blocks.filter((block) => block.type === 'text').map((block) => block.text || '').join('');
+    deps.logEvent('ok', {
+      operation: body.operation, model: modelKey, served_model: response.model || null, stop_reason: response.stop_reason || null,
+      refusal_category: response.stop_reason === 'refusal' ? (response.stop_details?.category ?? null) : undefined,
+      input_tokens: response.usage?.input_tokens, output_tokens: response.usage?.output_tokens,
+      empty_text: text.trim() === '', other_blocks: blocks.filter((block) => block.type !== 'text').map((block) => block.type),
+    });
+    // stop_reason siempre: el cliente distingue una respuesta cortada por el
+    // límite de tokens de una con formato inválido (los clientes anteriores lo ignoran).
+    return send(200, { text, stop_reason: response.stop_reason || null });
   } catch (error) {
-    deps.logEvent('upstream_error', { operation: body.operation, status: error?.status || null });
-    return fail(502, 'upstream_error');
+    const code = classifyUpstreamError(error);
+    // Solo metadatos del error (nunca el mensaje del proveedor, que puede traer datos de la cuenta).
+    deps.logEvent('upstream_error', {
+      operation: body.operation, model: modelKey, status: error?.status || null, code,
+      error_type: error?.error?.error?.type || error?.error?.type || error?.name || null,
+      request_id: error?.requestID || error?.request_id || null,
+    });
+    return fail(502, code);
   }
 };
