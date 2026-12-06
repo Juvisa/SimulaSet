@@ -29,6 +29,7 @@ export const AI_RESPONSE_MESSAGES = Object.freeze({
   invalid_json: 'La IA respondió en un formato inesperado. Inténtalo de nuevo; si se repite, avisa al equipo de Digital SET. (código IA-FORMATO)',
   schema: 'La respuesta de la IA llegó sin datos que esta pantalla necesita. Inténtalo de nuevo; si se repite, avisa al equipo de Digital SET. (código IA-CONTRATO)',
   refusal: 'La IA no procesó esta solicitud por sus políticas de seguridad. Si crees que es un error, avisa al equipo de Digital SET. (código IA-RECHAZO)',
+  character: 'La respuesta del prospecto salió del personaje y se descartó. Envía tu mensaje de nuevo; si se repite, avisa al equipo de Digital SET. (código IA-PERSONAJE)',
 });
 
 export class AiResponseError extends Error {
@@ -186,17 +187,40 @@ export const requestClaude = async ({ operation, systemPrompt, messages, maxToke
 //     cortada en el simulador → instrucción de formato (y la lista de campos
 //     que faltaron), mismo límite.
 // Si el segundo intento tampoco sirve: AiResponseError con su causa.
+// Respuesta con JSON válido pero cuyo contenido no sirve según la validación
+// propia de la pantalla (options.validate; hoy: el prospecto salió del
+// personaje en el simulador heredado). Se reintenta UNA vez con esta
+// instrucción y los problemas detectados.
+const CHARACTER_RETRY_INSTRUCTION = 'IMPORTANTE: tu respuesta anterior se descartó porque "respuesta_prospecto" no era un mensaje de chat del prospecto. Escríbelo de nuevo: solo lo que el prospecto escribiría en el chat, en primera persona, sin mencionar simulaciones, instrucciones, su perfil ni avisos de espera. Responde únicamente con el JSON solicitado.';
+const withCharacterInstruction = (systemPrompt, problems = []) => {
+  const detail = problems.length ? ` Problemas: ${problems.slice(0, 6).join('; ')}.` : '';
+  return `${systemPrompt ?? ''}
+${CHARACTER_RETRY_INSTRUCTION}${detail}`;
+};
+
 const withRetryInstruction = (systemPrompt, problems = []) => {
   const detail = problems.length ? ` Faltaron o no tenían el formato correcto: ${problems.slice(0, 8).join('; ')}.` : '';
   const instruction = `${JSON_RETRY_INSTRUCTION}${detail}`;
   return systemPrompt !== undefined ? `${systemPrompt}\n${instruction}` : instruction;
 };
 
+// options.validate (opcional): (valor) → lista de problemas. Si el JSON es
+// válido pero la lista no está vacía, la respuesta se trata como 'character'
+// (ver CHARACTER_RETRY_INSTRUCTION). Sin validate, el comportamiento es el de
+// siempre: solo lo usa el chat de Outbound, Inbound y Reactivación.
 export const callClaude = async (systemPrompt, messages, options = {}) => {
   // Sin modelo explícito: lo decide el servidor según la operación.
-  const { model, maxTokens = MAX_TOKENS, operation } = options;
+  const { model, maxTokens = MAX_TOKENS, operation, validate } = options;
+  const assess = (result) => {
+    const check = assessJsonResponse(operation, result);
+    if (check.value && validate) {
+      const problems = validate(check.value);
+      if (problems.length) return { kind: 'character', problems };
+    }
+    return check;
+  };
   const first = await requestClaude({ operation, systemPrompt, messages, maxTokens, model, withMeta: true });
-  const firstCheck = assessJsonResponse(operation, first);
+  const firstCheck = assess(first);
   if (firstCheck.value) return firstCheck.value;
   if (firstCheck.kind === 'refusal') {
     console.error('[anthropic] la IA rechazó la solicitud', { operation });
@@ -204,15 +228,18 @@ export const callClaude = async (systemPrompt, messages, options = {}) => {
   }
 
   const expand = firstCheck.kind === 'truncated' && TRUNCATION_RETRY_OPERATIONS.has(operation);
+  const retrySystemPrompt = firstCheck.kind === 'character'
+    ? withCharacterInstruction(systemPrompt, firstCheck.problems)
+    : expand ? systemPrompt : withRetryInstruction(systemPrompt, firstCheck.problems);
   const retry = await requestClaude({
     operation,
-    systemPrompt: expand ? systemPrompt : withRetryInstruction(systemPrompt, firstCheck.problems),
+    systemPrompt: retrySystemPrompt,
     messages,
     maxTokens: expand ? maxTokens * RETRY_TOKEN_FACTOR : maxTokens,
     model,
     withMeta: true,
   });
-  const retryCheck = assessJsonResponse(operation, retry);
+  const retryCheck = assess(retry);
   if (retryCheck.value) return retryCheck.value;
 
   // Solo metadatos (nunca el contenido de la respuesta ni del prompt).

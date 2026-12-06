@@ -177,3 +177,51 @@ describe('SET Engine y Value Builder', () => {
     await expect(generateValueAsset({ expertName: 'X' })).rejects.toMatchObject({ code: 'ai_busy' });
   });
 });
+
+describe('validación propia de la pantalla (options.validate): prospecto fuera de personaje', () => {
+  const validate = (value) => (/simulaci[oó]n/i.test(value.respuesta_prospecto || '') ? ['respuesta_prospecto menciona la simulación'] : []);
+  const opts = { model: 'haiku', maxTokens: 800, operation: 'simulator_turn', validate };
+
+  it('fuera de personaje: un reintento con la instrucción de corrección, mismo límite; devuelve la respuesta válida', async () => {
+    stubReplies(json({ respuesta_prospecto: 'Estoy en simulación como Carlos' }), json({ respuesta_prospecto: 'Hola, ¿quién habla?' }));
+    await expect(callClaude('sistema', [{ role: 'user', content: 'x' }], opts)).resolves.toEqual({ respuesta_prospecto: 'Hola, ¿quién habla?' });
+    expect(sentBodies).toHaveLength(2);
+    expect(sentBodies.map((b) => b.maxTokens)).toEqual([800, 800]);
+    expect(sentBodies[1].systemPrompt).toMatch(/^sistema\n/);
+    expect(sentBodies[1].systemPrompt).toMatch(/se descartó porque "respuesta_prospecto" no era un mensaje de chat/);
+    expect(sentBodies[1].systemPrompt).toMatch(/menciona la simulación/);
+  });
+
+  it('fuera de personaje dos veces: se descarta con IA-PERSONAJE (nunca llega al alumno)', async () => {
+    quiet();
+    stubReplies(json({ respuesta_prospecto: 'simulación' }), json({ respuesta_prospecto: 'otra simulación' }));
+    const error = await callClaude('sistema', [{ role: 'user', content: 'x' }], opts).catch((e) => e);
+    expect(error).toBeInstanceOf(AiResponseError);
+    expect(error.kind).toBe('character');
+    expect(error.message).toMatch(/IA-PERSONAJE/);
+    expect(sentBodies).toHaveLength(2);
+  });
+
+  it('JSON inválido y luego fuera de personaje: sigue siendo como máximo 2 solicitudes', async () => {
+    quiet();
+    stubReplies({ text: 'no json' }, json({ respuesta_prospecto: 'simulación' }));
+    const error = await callClaude('sistema', [{ role: 'user', content: 'x' }], opts).catch((e) => e);
+    expect(error.kind).toBe('character');
+    expect(sentBodies).toHaveLength(2);
+  });
+
+  it('rechazo de seguridad: no se valida ni se reintenta', async () => {
+    quiet();
+    stubReplies({ text: '', stop_reason: 'refusal' });
+    const error = await callClaude('sistema', [{ role: 'user', content: 'x' }], opts).catch((e) => e);
+    expect(error.kind).toBe('refusal');
+    expect(sentBodies).toHaveLength(1);
+  });
+
+  it('sin validate (Primer contacto y demás funciones): el mismo contenido se acepta como siempre', async () => {
+    stubReplies(json({ respuesta_prospecto: 'Estoy en simulación como Carlos' }));
+    await expect(callClaude('sistema', [{ role: 'user', content: 'x' }], { model: 'haiku', maxTokens: 300, operation: 'simulator_turn' }))
+      .resolves.toEqual({ respuesta_prospecto: 'Estoy en simulación como Carlos' });
+    expect(sentBodies).toHaveLength(1);
+  });
+});
