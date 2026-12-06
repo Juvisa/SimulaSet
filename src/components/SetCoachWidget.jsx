@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Zap, X, Send, Loader2, ShieldCheck } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { askSetCoach } from '../utils/anthropic';
+import CoachMarkdown from './CoachMarkdown';
 
 const QUICK_QUESTIONS = [
   'El lead me dejó en visto tras el precio, ¿qué respondo?',
@@ -84,11 +85,16 @@ const SetCoachWidget = () => {
 
             {messages.map((msg, index) => (
               <div key={index} className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}>
-                <div className={`max-w-[85%] whitespace-pre-line rounded-2xl px-3 py-2 text-xs leading-relaxed ${
-                  msg.role === 'user' ? 'bg-accent-coral text-white' : 'border border-border-subtle bg-bg-input text-text-primary'
-                }`}>
-                  {msg.text}
-                </div>
+                {msg.role === 'user' ? (
+                  // El mensaje del setter se muestra tal cual, como texto plano.
+                  <div className="max-w-[85%] whitespace-pre-line rounded-2xl bg-accent-coral px-3 py-2 text-xs leading-relaxed text-white">
+                    {msg.text}
+                  </div>
+                ) : (
+                  <div className="max-w-[85%] rounded-2xl border border-border-subtle bg-bg-input px-3 py-2 text-xs leading-relaxed text-text-primary">
+                    <CoachMarkdown text={msg.text} />
+                  </div>
+                )}
               </div>
             ))}
 
