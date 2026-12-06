@@ -62,20 +62,50 @@ export const buildLegacyHistory = ({ mode, project, profile, messages, newSetter
   return history;
 };
 
+// Nombres internos reales del simulador: claves del JSON de respuesta, estados
+// del lead, situaciones de Reactivación y campos del perfil. Solo estos cuentan
+// como fuga técnica; un correo o un usuario con guion bajo
+// («carlos_mendoza@gmail.com») es un dato normal del prospecto.
+export const INTERNAL_IDENTIFIERS = Object.freeze([
+  // Respuesta del turno (respuesta_prospecto + coaching).
+  'respuesta_prospecto', 'estado_lead', 'etapa_set', 'puntuacion_mensaje', 'que_hizo_bien', 'que_mejorar',
+  'mensaje_alternativo', 'recurso_sugerido', 'nivel_fomo', 'probabilidad_asistencia', 'probabilidad_reagendamiento',
+  // Estados del lead.
+  'pidio_llamada', 'confirmado_con_entusiasmo', 'quiere_reagendar', 'sin_compromiso',
+  // Situaciones de Reactivación.
+  'no_show', 'lead_frio',
+  // Perfil del prospecto y consigna técnica.
+  'objecion_probable', 'nivel_consciencia', 'apertura_inicial', 'tipNegocio', 'situacionReactivacion',
+  'start_simulation', 'simulator_turn',
+]);
+const INTERNAL_IDENTIFIER_RE = new RegExp(`(^|[^\\w@.])(${INTERNAL_IDENTIFIERS.join('|')})(?![\\w@])`, 'i');
+
+// Frases negadas («no soy un bot», «no soy una IA») que no deben contar.
+const NEGATED_SELF_RE = /\bno\s+soy\b/gi;
+
 // Señales de que el texto no es un mensaje de chat del prospecto. Cada patrón
-// apunta a lenguaje que una persona real no escribiría en ese chat (se probó
-// contra conversaciones reales para evitar falsos positivos: «se me complicó»,
-// «¿quién habla?», «simulación de sonrisa», mayúsculas de enojo…).
+// apunta a lenguaje que una persona real no escribiría en ese chat. Se probó
+// contra conversaciones reales y frases naturales para evitar falsos
+// positivos: «se me complicó», «simulación de sonrisa», «ya pagué un
+// coaching», «¿eres un bot?», «mi correo es carlos_mendoza@…», «soy el
+// prospecto ideal», mayúsculas de enojo…
+// Sin lookbehind en los patrones: Safari antiguo no lo admite.
 const CHARACTER_PATTERNS = Object.freeze([
   [/START_SIMULATION|inicio de la conversaci[oó]n|consigna del sistema/i, 'menciona la consigna técnica de inicio'],
   [/\b(estoy|estamos|seguimos|empieza|comienza|inicia|modo)\s+(en\s+)?(la\s+|una\s+)?simulaci[oó]n\b|\bes una simulaci[oó]n\b|\bsimulaci[oó]n (de venta|de prospect|de rol|como)|\bsimulando (ser|que soy)/i, 'menciona la simulación'],
-  [/\b(soy|como|eres)\s+(una?\s+)?(ia|i\.a\.|inteligencia artificial|modelo de lenguaje|asistente virtual|chatbot|bot)\b/i, 'se presenta como IA'],
+  // Solo cuando el propio prospecto se declara IA o bot. Preguntar «¿eres un
+  // bot?» o decir «me escribes como un bot» es natural; «no soy un bot» también.
+  [/\bsoy\s+(una?\s+)?(ia|i\.a\.|inteligencia artificial|modelo de lenguaje|asistente virtual|asistente de ia|chatbot|bot)\b|\bcomo\s+(una\s+)?(ia|i\.a\.|inteligencia artificial|modelo de lenguaje|asistente virtual)\s*,|\bmodelo de lenguaje\b/i, 'se presenta como IA', { ignoreNegated: true }],
   [/\b(mi personaje|interpreto (a|al|el papel)|interpretando (a|al|el papel)|en el (papel|rol) de|haciendo de (prospecto|lead|cliente))\b/i, 'habla de su personaje'],
-  [/\bsoy (un|una|el|la) (lead|prospecto)\b|\b(lead|prospecto) en modo\b/i, 'se describe como lead o prospecto'],
+  // Solo la autodescripción técnica («soy un lead en modo…», «soy un
+  // prospecto frío»), no «soy el prospecto ideal» ni «¿soy un lead más?».
+  [/\bsoy (un|una|el|la) (lead|prospecto)\s+(en|con|de tipo|fr[ií]o|fr[ií]a|tibio|tibia|caliente|resistente|no[_ -]?show)\b|\b(lead|prospecto) en modo\b/i, 'se describe como lead o prospecto'],
   [/\bresistencia (alta|media|baja)\b|\btemperatura (fr[ií]a|fr[ií]o|tibia|tibio|caliente)\b|\bnivel de consciencia\b/i, 'revela datos internos del perfil'],
   [/\bmodo\s+(outbound|inbound|reactivaci[oó]n|no[_ -]?show)\b/i, 'revela la modalidad'],
-  [/\b[a-z]+_[a-z]+(?:_[a-z]+)*\b/i, 'contiene un identificador técnico'],
-  [/\b(coaching|puntuaci[oó]n del mensaje|estado del lead|etapa set)\b/i, 'mezcla la evaluación con el mensaje'],
+  [INTERNAL_IDENTIFIER_RE, 'contiene un identificador técnico'],
+  // La evaluación del setter mezclada en el mensaje («Coaching: …»,
+  // «puntuación del mensaje»), no una experiencia real («ya pagué un coaching»).
+  [/(^|\n)\s*[*_]*coaching[*_]*\s*:|\bcoaching (para|del|al) setter\b|\bpuntuaci[oó]n del mensaje\b|\bestado del lead\b|\betapa set\b/i, 'mezcla la evaluación con el mensaje'],
   [/esperando (tu|el|su|un)?\s*(primer )?mensaje|espero (tu|el|su) primer mensaje|(primer|tu) mensaje del setter|\bsetter:/i, 'es un aviso de espera, no un mensaje'],
   [/^\s*[[{]/, 'contiene datos estructurados'],
 ]);
@@ -84,7 +114,10 @@ const CHARACTER_PATTERNS = Object.freeze([
 export const findCharacterProblems = (text) => {
   const message = typeof text === 'string' ? text.trim() : '';
   if (!message) return ['respuesta_prospecto vacía'];
-  return CHARACTER_PATTERNS.filter(([re]) => re.test(message)).map(([, label]) => `respuesta_prospecto ${label}`);
+  const withoutNegations = message.replace(NEGATED_SELF_RE, ' ');
+  return CHARACTER_PATTERNS
+    .filter(([re, , options]) => re.test(options?.ignoreNegated ? withoutNegations : message))
+    .map(([, label]) => `respuesta_prospecto ${label}`);
 };
 
 // Validación que callClaude aplica a cada respuesta del chat heredado.

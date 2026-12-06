@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import {
-  LEGACY_FALLBACK_OPENINGS, LEGACY_MODES, buildLegacyHistory, buildLegacyOpeningRequest, findCharacterProblems, validateLegacyTurn,
+  INTERNAL_IDENTIFIERS, LEGACY_FALLBACK_OPENINGS, LEGACY_MODES, buildLegacyHistory, buildLegacyOpeningRequest, findCharacterProblems, validateLegacyTurn,
 } from './legacyCharacter';
 import {
   buildInboundSystemPrompt, buildOutboundSystemPrompt, buildPrimerContactoSystemPrompt, buildReactivacionSystemPrompt,
@@ -30,6 +30,23 @@ const IN_CHARACTER = [
   'Hace frío y la temperatura del consultorio no ayuda, jaja. ¿Qué me ibas a contar?',
   'Mi rol en la clínica es atender, no tengo tiempo para marketing.',
   'Ok, ahí estaré.',
+  // Falsos positivos encontrados en la revisión previa a publicar (06/12/2026).
+  'Ya pagué un coaching el año pasado y no me sirvió de nada.',
+  '¿Esto es otro coaching de ventas?',
+  'Hice un coaching con otra mentora y la verdad me fue bien, pero caro.',
+  'Mi coach me dijo lo mismo. Coaching ya tuve suficiente, gracias.',
+  '¿Eres un bot? Me escribes como un bot.',
+  '¿Hablo con una persona o con una IA?',
+  'Jaja no soy un bot, solo estoy ocupado.',
+  'Mi correo es carlos_mendoza@gmail.com',
+  'Te paso mi usuario: dra_ana_torres',
+  'Escríbeme a no_show_dental@clinica.com si hace falta.',
+  'Mi Instagram es @laura_mendez_fit',
+  'Soy el prospecto ideal según ustedes, ¿no?',
+  '¿O sea que soy un lead más para ti?',
+  'Ah, ¿soy un prospecto para ustedes? Ok.',
+  'Ese día tuve un no show con un paciente y me desordenó todo.',
+  'La verdad estoy en modo supervivencia este mes.',
 ];
 
 describe('apertura de Outbound, Inbound y Reactivación (reemplaza START_SIMULATION)', () => {
@@ -95,8 +112,35 @@ describe('detección de respuestas fuera de personaje', () => {
     ['aviso de espera', 'Esperando tu mensaje…'],
     ['menciona la consigna', 'START_SIMULATION recibido'],
     ['dice que es una simulación', 'Recuerda que esto es una simulación de ventas.'],
+    // Se conservan las fugas verdaderas tras afinar el detector.
+    ['se declara bot', 'Soy un bot de prueba, escribe tu mensaje.'],
+    ['habla como IA', 'Como IA, no puedo agendar llamadas reales.'],
+    ['modelo de lenguaje', 'Recuerda que respondo con un modelo de lenguaje.'],
+    ['se describe como lead técnico', 'Soy un prospecto frío y resistente, convénceme.'],
+    ['lead en modo', 'Ok, actúo como lead en modo reactivación.'],
+    ['situación interna', 'Perfil: no_show, sin avisar.'],
+    ['situación interna en mayúsculas', 'Situación NO_SHOW, adelante.'],
+    ['estado interno', 'Listo, quedo en sin_compromiso.'],
+    ['clave del JSON entre comillas', 'Mi "respuesta_prospecto" es: hola'],
+    ['campo del perfil', 'tipNegocio: consultorio dental'],
+    ['coaching como etiqueta', 'Hola, ¿quién eres?\nCoaching: buen inicio, pero falta empatía.'],
+    ['coaching en negrita', '**Coaching:** el setter fue directo.'],
+    ['coaching para el setter', 'Aquí va el coaching para el setter: mejora la apertura.'],
+    ['puntuación del mensaje', 'Puntuación del mensaje: 7/10'],
   ])('marca: %s', (_, text) => {
     expect(findCharacterProblems(text).length).toBeGreaterThan(0);
+  });
+
+  it('los nombres internos cubren todos los identificadores de los prompts de las 3 modalidades', () => {
+    const builders = [buildOutboundSystemPrompt, buildInboundSystemPrompt, buildReactivacionSystemPrompt];
+    const used = new Set(builders.flatMap((build) => [...build(PROJECT, PROFILE).matchAll(/\b[a-z]+(?:_[a-z]+)+\b/gi)].map((m) => m[0].toLowerCase())));
+    const known = INTERNAL_IDENTIFIERS.map((id) => id.toLowerCase());
+    expect([...used].filter((id) => !known.includes(id))).toEqual([]);
+  });
+
+  it.each(INTERNAL_IDENTIFIERS)('marca el nombre interno %s, pero no dentro de un correo', (id) => {
+    expect(findCharacterProblems(`Ok, ${id}.`)).toContain('respuesta_prospecto contiene un identificador técnico');
+    expect(findCharacterProblems(`Escríbeme a ${id}@correo.com`)).not.toContain('respuesta_prospecto contiene un identificador técnico');
   });
 
   it.each(IN_CHARACTER)('no marca un mensaje real del prospecto: %s', (text) => {
