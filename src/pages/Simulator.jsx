@@ -3,7 +3,8 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { saveSimulatorSession } from '../utils/simulatorSessions';
 import { getProjectById } from '../utils/projects';
-import { AiRequestError, callClaude, generateProspectProfile } from '../utils/anthropic';
+import { AiRequestError, AiResponseError, callClaude, generateProspectProfile } from '../utils/anthropic';
+import { LEGACY_FALLBACK_OPENINGS, buildLegacyHistory, buildLegacyOpeningRequest, validateLegacyTurn } from '../utils/legacyCharacter';
 import {
   buildOutboundSystemPrompt,
   buildInboundSystemPrompt,
@@ -36,7 +37,9 @@ const PRIMER_CONTACTO = 'primer_contacto';
 // margen no cuesta más que lo que el modelo realmente responde. El
 // reintento automático de callClaude (ver utils/anthropic.js) es la defensa
 // real contra esto; el margen extra de tokens es una segunda capa.
-const CHAT_MODEL_OPTIONS = { model: 'haiku', maxTokens: 800, operation: 'simulator_turn' };
+// Outbound, Inbound y Reactivación: cada respuesta se valida (el prospecto no
+// puede salir del personaje ni llegar vacío); ver utils/legacyCharacter.js.
+const CHAT_MODEL_OPTIONS = { model: 'haiku', maxTokens: 800, operation: 'simulator_turn', validate: validateLegacyTurn };
 
 const buildSystemPrompt = (mode, project, prospectProfile) => {
   if (mode === 'outbound') return buildOutboundSystemPrompt(project, prospectProfile);
@@ -274,10 +277,20 @@ const Simulator = () => {
         setLoading(false);
         return;
       }
-      const systemPrompt = buildSystemPrompt(mode, proj, { ...profile, ...config });
-      // Get initial message
-      const initMessages = [{ role: 'user', content: 'START_SIMULATION' }];
-      const response = await callClaude(systemPrompt, initMessages, CHAT_MODEL_OPTIONS);
+      const fullProfile = { ...profile, ...config };
+      const systemPrompt = buildSystemPrompt(mode, proj, fullProfile);
+      // Apertura: consigna explícita por modalidad (antes "START_SIMULATION",
+      // que el modelo a veces tomaba como una orden fuera de la ficción). Si la
+      // IA no logra una apertura válida tras su reintento, se usa una apertura
+      // neutra de respaldo para que la sesión pueda empezar igual.
+      const initMessages = [{ role: 'user', content: buildLegacyOpeningRequest(mode, proj, fullProfile) }];
+      let response;
+      try {
+        response = await callClaude(systemPrompt, initMessages, CHAT_MODEL_OPTIONS);
+      } catch (openingError) {
+        if (!(openingError instanceof AiResponseError && openingError.kind === 'character')) throw openingError;
+        response = LEGACY_FALLBACK_OPENINGS[mode] || LEGACY_FALLBACK_OPENINGS.outbound;
+      }
       const prospectMsg = {
         id: crypto.randomUUID(),
         role: 'prospect',
@@ -324,18 +337,12 @@ const Simulator = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingClose]);
 
-  const buildAPIMessages = (currentMessages, newSetterMessage) => {
-    const history = [];
-    for (const m of currentMessages) {
-      if (m.role === 'prospect') {
-        history.push({ role: 'assistant', content: m.content });
-      } else if (m.role === 'setter') {
-        history.push({ role: 'user', content: m.content });
-      }
-    }
-    history.push({ role: 'user', content: newSetterMessage });
-    return history;
-  };
+  // Conversación enviada al modelo (Outbound, Inbound y Reactivación): empieza
+  // con la misma consigna de apertura, así el modelo ve siempre una
+  // conversación coherente (ver utils/legacyCharacter.js).
+  const buildAPIMessages = (currentMessages, newSetterMessage) => buildLegacyHistory({
+    mode, project, profile: { ...prospectProfile, ...config }, messages: currentMessages, newSetterMessage,
+  });
 
   // Primer contacto: el prospecto se muestra apenas llega y el coaching se
   // agrega a ese mismo turno cuando termina. Mientras tanto no se puede enviar
@@ -448,7 +455,10 @@ const Simulator = () => {
       // campo de texto para reenviarlo sin perder la conversación. En Primer
       // contacto, un corte de red que persiste tras el reintento se trata igual.
       const network = mode === PRIMER_CONTACTO && isNetworkError(err);
-      const rejected = err instanceof AiRequestError || network;
+      // Respuesta fuera de personaje descartada: el mensaje del setter vuelve
+      // al campo de texto para reenviarlo (no queda sin respuesta en el chat).
+      const discarded = err instanceof AiResponseError && err.kind === 'character';
+      const rejected = err instanceof AiRequestError || network || discarded;
       if (rejected) setInput(text);
       setAwaitingProspect(false);
       setMessages(prev => [...(rejected ? prev.filter(m => m.id !== setterMsg.id) : prev), {
